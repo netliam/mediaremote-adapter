@@ -255,7 +255,9 @@ public class MediaController {
     }
     
     public func stopListening() {
-        listeningProcess?.terminate()
+        if let process = listeningProcess, process.isRunning {
+            process.terminate()
+        }
         playbackTimer?.invalidate()
         listeningProcess = nil
     }
