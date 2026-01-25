@@ -12,6 +12,7 @@ public class MediaController {
 
     private var listeningProcess: Process?
     private var dataBuffer = Data()
+    private let bufferLock = NSLock()
     private var playbackTimer: Timer?
     private var playbackInfo: (baseTime: TimeInterval, baseTimestamp: TimeInterval)?
     private var currentTrackIdentifier: String?
@@ -156,7 +157,7 @@ public class MediaController {
         eventCount = 0
         startListeningInternal()
     }
-
+    
     private func startListeningInternal() {
         guard let scriptPath = perlScriptPath else {
             return
@@ -164,10 +165,8 @@ public class MediaController {
         guard let libraryPath = libraryPath else {
             return
         }
-
         listeningProcess = Process()
         listeningProcess?.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-
         var arguments = [scriptPath]
         if let bundleId = bundleIdentifier {
             arguments.append("--id")
@@ -175,49 +174,47 @@ public class MediaController {
         }
         arguments.append(contentsOf: [libraryPath, "loop"])
         listeningProcess?.arguments = arguments
-
         let outputPipe = Pipe()
         listeningProcess?.standardOutput = outputPipe
-
         outputPipe.fileHandleForReading.readabilityHandler = { [weak self] fileHandle in
             guard let self = self else { return }
-
             let incomingData = fileHandle.availableData
             if incomingData.isEmpty {
-                // This can happen when the process terminates.
                 return
             }
-
+            
+            self.bufferLock.lock()
             self.dataBuffer.append(incomingData)
-
-            // Process all complete lines in the buffer.
-            guard let newlineData = "\n".data(using: .utf8) else { return }
+            
+            guard let newlineData = "\n".data(using: .utf8) else {
+                self.bufferLock.unlock()
+                return
+            }
+            
             while let range = self.dataBuffer.firstRange(of: newlineData) {
-                // Bounds check before accessing subrange
                 guard range.lowerBound <= self.dataBuffer.count else {
                     break
                 }
-
+                
                 let lineData = self.dataBuffer.subdata(in: 0..<range.lowerBound)
-
-                // Remove the line and the newline character from the buffer.
                 self.dataBuffer.removeSubrange(0..<range.upperBound)
-
-                // Check for NIL response indicating no media player
+                
+                // Unlock before processing - we're done with the buffer for this line
+                self.bufferLock.unlock()
+                
                 if lineData == "NIL".data(using: .utf8) {
                     DispatchQueue.main.async {
                         self.onTrackInfoReceived?(nil)
                     }
+                    self.bufferLock.lock()
                     continue
                 }
-
+                
                 if !lineData.isEmpty {
                     self.eventCount += 1
-
                     do {
                         let trackInfo = try JSONDecoder().decode(TrackInfo.self, from: lineData)
                         DispatchQueue.main.async {
-                            // Check if we need to restart after processing
                             if self.eventCount >= self.restartThreshold {
                                 self.restartListeningProcess()
                             } else {
@@ -231,20 +228,24 @@ public class MediaController {
                         }
                     }
                 }
+                
+                // Re-lock for next iteration
+                self.bufferLock.lock()
             }
+            
+            self.bufferLock.unlock()
         }
-
+        
         listeningProcess?.terminationHandler = { [weak self] process in
             DispatchQueue.main.async {
                 self?.listeningProcess = nil
                 self?.playbackTimer?.invalidate()
-                // Don't call onListenerTerminated if this is a planned restart
                 if self?.eventCount != 0 {
                     self?.onListenerTerminated?()
                 }
             }
         }
-
+        
         do {
             try listeningProcess?.run()
         } catch {
@@ -252,7 +253,7 @@ public class MediaController {
             listeningProcess = nil
         }
     }
-
+    
     public func stopListening() {
         listeningProcess?.terminate()
         playbackTimer?.invalidate()
